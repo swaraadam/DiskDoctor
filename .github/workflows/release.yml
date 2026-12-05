@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build and release, e.g. v1.0.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Resolve tag
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun swiftc --version
+          xcrun --sdk macosx --show-sdk-version
+
+      - name: Build universal app
+        env:
+          UNIVERSAL: "1"
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: bash scripts/build.sh
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent build/DiskDoctor.app "dist/DiskDoctor-${{ steps.meta.outputs.version }}.zip"
+          shasum -a 256 dist/*.zip | tee dist/SHA256SUMS.txt
+
+      - name: Extract release notes
+        run: |
+          V="${{ steps.meta.outputs.version }}"
+          awk -v v="$V" '
+            $0 ~ "^## \\[" v "\\]" { found=1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > dist/notes.md
+          {
+            echo ""
+            echo "### Install"
+            echo "Download \`DiskDoctor-$V.zip\`, unzip it, and move **DiskDoctor.app** to Applications."
+            echo "This build is ad-hoc signed and not notarized. On first launch, right-click the app and choose **Open**, or run:"
+            echo '```'
+            echo 'xattr -dr com.apple.quarantine /Applications/DiskDoctor.app'
+            echo '```'
+            echo "Requires macOS 14 or later (Apple Silicon and Intel)."
+          } >> dist/notes.md
+          cat dist/notes.md
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Disk Doctor ${{ steps.meta.outputs.version }}
+          body_path: dist/notes.md
+          files: |
+            dist/DiskDoctor-${{ steps.meta.outputs.version }}.zip
+            dist/SHA256SUMS.txt
